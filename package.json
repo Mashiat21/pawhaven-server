@@ -1,0 +1,22 @@
+{
+  "name": "pawhaven-server",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "keywords": [],
+  "author": "Mashiat Jarin, Sutopa Dey",
+  "license": "ISC",
+  "description": "Backend for PawHaven pet adoption platform",
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^5.1.0",
+    "firebase-admin": "^13.4.0",
+    "jsonwebtoken": "^9.0.2",
+    "mongodb": "^6.17.0",
+    "stripe": "^18.2.1"
+  }
+}
