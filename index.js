@@ -9,7 +9,10 @@ const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
 const app = express();
 const port = process.env.PORT || 5000;
 
-app.use(cors({ origin: process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',') : true }));
+const allowedOrigins = process.env.CLIENT_URL
+  ? process.env.CLIENT_URL.split(',').map((url) => url.trim()).filter(Boolean)
+  : true;
+app.use(cors({ origin: allowedOrigins }));
 app.use(express.json({ limit: '5mb' }));
 
 if (!admin.apps.length) {
@@ -32,8 +35,23 @@ const requestCollection = db.collection('requests');
 const donationCollection = db.collection('donations');
 
 const PAGE_SIZE = 6;
+const MAX_IMAGE_LENGTH = 3_000_000;
 
-const isValidId = (id) => ObjectId.isValid(id) && String(new ObjectId(id)) === id;
+const isValidId = (id) => typeof id === 'string' && ObjectId.isValid(id) && String(new ObjectId(id)) === id;
+
+const isText = (value, max = 5000) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
+
+const queryText = (value) => (typeof value === 'string' ? value.trim() : '');
+
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const getPaging = (query) => {
+  const page = Math.max(parseInt(query.page) || 0, 0);
+  const limit = Math.min(Math.max(parseInt(query.limit) || PAGE_SIZE, 1), 50);
+  return { page, limit };
+};
+
+const todayInDhaka = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Dhaka' });
 
 const verifyToken = async (req, res, next) => {
   const authHeader = req.headers.authorization;
@@ -82,25 +100,35 @@ const pick = (body, fields) => {
 };
 
 const validatePet = (pet, partial = false) => {
-  const required = ['name', 'age', 'category', 'location', 'shortDescription', 'image'];
-  for (const field of required) {
+  const fields = { name: 100, age: 50, category: 50, location: 200, shortDescription: 300, image: MAX_IMAGE_LENGTH };
+  for (const [field, max] of Object.entries(fields)) {
     if (partial && pet[field] === undefined) continue;
-    if (!pet[field] || !String(pet[field]).trim()) return `${field} is required`;
+    if (!isText(pet[field], max)) return `${field} is required`;
+  }
+  if (pet.longDescription !== undefined && typeof pet.longDescription !== 'string') {
+    return 'longDescription is invalid';
   }
   return null;
 };
 
 const validateCampaign = (campaign, partial = false) => {
-  const required = ['petName', 'petImage', 'maxAmount', 'lastDate', 'shortDescription'];
-  for (const field of required) {
+  const fields = { petName: 100, petImage: MAX_IMAGE_LENGTH, shortDescription: 300 };
+  for (const [field, max] of Object.entries(fields)) {
     if (partial && campaign[field] === undefined) continue;
-    if (!campaign[field] || !String(campaign[field]).trim()) return `${field} is required`;
+    if (!isText(campaign[field], max)) return `${field} is required`;
   }
-  if (campaign.maxAmount !== undefined && (isNaN(campaign.maxAmount) || Number(campaign.maxAmount) <= 0)) {
-    return 'maxAmount must be a positive number';
+  if (!partial || campaign.maxAmount !== undefined) {
+    const amount = Number(campaign.maxAmount);
+    if (!Number.isInteger(amount) || amount < 100) return 'maxAmount must be a whole number of at least 100';
   }
-  if (campaign.lastDate !== undefined && isNaN(new Date(campaign.lastDate))) {
-    return 'lastDate is invalid';
+  if (!partial || campaign.lastDate !== undefined) {
+    if (typeof campaign.lastDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(campaign.lastDate)) {
+      return 'lastDate is invalid';
+    }
+    if (campaign.lastDate < todayInDhaka()) return 'last date cannot be in the past';
+  }
+  if (campaign.longDescription !== undefined && typeof campaign.longDescription !== 'string') {
+    return 'longDescription is invalid';
   }
   return null;
 };
@@ -108,7 +136,7 @@ const validateCampaign = (campaign, partial = false) => {
 const isCampaignOpen = (campaign) =>
   !campaign.paused &&
   campaign.donatedAmount < campaign.maxAmount &&
-  new Date(campaign.lastDate) >= new Date(new Date().toDateString());
+  String(campaign.lastDate).slice(0, 10) >= todayInDhaka();
 
 app.get('/', (req, res) => {
   res.send('PawHaven server is running');
@@ -117,38 +145,43 @@ app.get('/', (req, res) => {
 // auth
 app.post('/jwt', async (req, res) => {
   const { idToken } = req.body;
-  if (!idToken) {
+  if (typeof idToken !== 'string' || !idToken) {
     return res.status(400).send({ message: 'idToken is required' });
   }
+  let firebaseUser;
   try {
-    const firebaseUser = await admin.auth().verifyIdToken(idToken);
-    const email = firebaseUser.email;
-    if (!email) {
-      return res.status(400).send({ message: 'account has no email' });
-    }
-
-    let user = await userCollection.findOne({ email });
-    if (!user) {
-      user = {
-        name: req.body.name || firebaseUser.name || email.split('@')[0],
-        email,
-        image: req.body.image || firebaseUser.picture || '',
-        role: email === process.env.ADMIN_EMAIL ? 'admin' : 'user',
-        banned: false,
-        createdAt: new Date(),
-      };
-      const result = await userCollection.insertOne(user);
-      user._id = result.insertedId;
-    }
-    if (user.banned) {
-      return res.status(403).send({ message: 'your account has been banned' });
-    }
-
-    const token = jwt.sign({ email }, process.env.ACCESS_TOKEN_SECRET, { expiresIn: '7d' });
-    res.send({ token, user });
+    firebaseUser = await admin.auth().verifyIdToken(idToken);
   } catch (error) {
-    res.status(401).send({ message: 'invalid firebase token' });
+    return res.status(401).send({ message: 'invalid firebase token' });
   }
+  const email = firebaseUser.email;
+  if (!email) {
+    return res.status(400).send({ message: 'account has no email' });
+  }
+  const isAdminEmail = email === process.env.ADMIN_EMAIL && firebaseUser.email_verified === true;
+
+  let user = await userCollection.findOne({ email });
+  if (!user) {
+    user = {
+      name: (isText(req.body.name, 100) && req.body.name) || firebaseUser.name || email.split('@')[0],
+      email,
+      image: (isText(req.body.image, MAX_IMAGE_LENGTH) && req.body.image) || firebaseUser.picture || '',
+      role: isAdminEmail ? 'admin' : 'user',
+      banned: false,
+      createdAt: new Date(),
+    };
+    const result = await userCollection.insertOne(user);
+    user._id = result.insertedId;
+  } else if (isAdminEmail && user.role !== 'admin') {
+    await userCollection.updateOne({ _id: user._id }, { $set: { role: 'admin' } });
+    user.role = 'admin';
+  }
+  if (user.banned) {
+    return res.status(403).send({ message: 'your account has been banned' });
+  }
+
+  const token = jwt.sign({ email }, process.env.ACCESS_TOKEN_SECRET, { expiresIn: '7d' });
+  res.send({ token, user });
 });
 
 // users
@@ -158,8 +191,16 @@ app.get('/users/me', verifyToken, (req, res) => {
 
 app.patch('/users/me', verifyToken, async (req, res) => {
   const updated = pick(req.body, ['name', 'image', 'phone', 'address']);
-  if (updated.name !== undefined && !updated.name.trim()) {
+  if (updated.name !== undefined && !isText(updated.name, 100)) {
     return res.status(400).send({ message: 'name is required' });
+  }
+  for (const field of ['image', 'phone', 'address']) {
+    if (updated[field] !== undefined && typeof updated[field] !== 'string') {
+      return res.status(400).send({ message: `${field} is invalid` });
+    }
+  }
+  if (updated.image && updated.image.length > MAX_IMAGE_LENGTH) {
+    return res.status(400).send({ message: 'image is too large' });
   }
   await userCollection.updateOne({ email: req.user.email }, { $set: updated });
   const user = await userCollection.findOne({ email: req.user.email });
@@ -167,7 +208,7 @@ app.patch('/users/me', verifyToken, async (req, res) => {
 });
 
 app.get('/users', verifyToken, verifyAdmin, async (req, res) => {
-  const search = req.query.search || '';
+  const search = escapeRegex(queryText(req.query.search));
   const query = search
     ? { $or: [{ name: { $regex: search, $options: 'i' } }, { email: { $regex: search, $options: 'i' } }] }
     : {};
@@ -199,22 +240,28 @@ app.patch('/users/:id/ban', verifyToken, verifyAdmin, checkId, async (req, res) 
   if (target.email === req.user.email) {
     return res.status(400).send({ message: 'you cannot ban yourself' });
   }
-  const result = await userCollection.updateOne({ _id: target._id }, { $set: { banned: !!req.body.banned } });
+  const banned = req.body.banned === true;
+  const result = await userCollection.updateOne({ _id: target._id }, { $set: { banned } });
+  if (banned) {
+    await campaignCollection.updateMany({ createdBy: target.email }, { $set: { paused: true } });
+  }
   res.send(result);
 });
 
 // pets
 app.get('/pets', async (req, res) => {
-  const { search = '', category = '' } = req.query;
-  const page = Math.max(parseInt(req.query.page) || 0, 0);
-  const limit = Math.min(parseInt(req.query.limit) || PAGE_SIZE, 50);
+  const search = queryText(req.query.search);
+  const category = queryText(req.query.category);
+  const { page, limit } = getPaging(req.query);
 
-  const query = { adopted: false };
-  if (search) query.name = { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+  const bannedUsers = await userCollection.find({ banned: true }, { projection: { email: 1 } }).toArray();
+  const bannedEmails = bannedUsers.map((u) => u.email);
+  const query = { adopted: false, addedBy: { $nin: bannedEmails } };
+  if (search) query.name = { $regex: escapeRegex(search), $options: 'i' };
   if (category && category !== 'All') query.category = category;
 
   const pets = await petCollection
-    .find(query)
+    .find(query, { projection: { addedBy: 0 } })
     .sort({ createdAt: -1 })
     .skip(page * limit)
     .limit(limit + 1)
@@ -225,7 +272,7 @@ app.get('/pets', async (req, res) => {
 });
 
 app.get('/pets/:id', checkId, async (req, res) => {
-  const pet = await petCollection.findOne({ _id: new ObjectId(req.params.id) });
+  const pet = await petCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { addedBy: 0 } });
   if (!pet) {
     return res.status(404).send({ message: 'pet not found' });
   }
@@ -252,6 +299,7 @@ app.post('/pets', verifyToken, async (req, res) => {
     ...pet,
     adopted: false,
     addedBy: req.user.email,
+    ownerId: String(req.user._id),
     ownerName: req.user.name,
     createdAt: new Date(),
   };
@@ -273,6 +321,12 @@ app.put('/pets/:id', verifyToken, checkId, async (req, res) => {
     return res.status(400).send({ message: error });
   }
   const result = await petCollection.updateOne({ _id: pet._id }, { $set: updated });
+  if (updated.name || updated.image) {
+    await requestCollection.updateMany(
+      { petId: req.params.id },
+      { $set: { petName: updated.name || pet.name, petImage: updated.image || pet.image } }
+    );
+  }
   res.send(result);
 });
 
@@ -284,7 +338,17 @@ app.patch('/pets/:id/status', verifyToken, checkId, async (req, res) => {
   if (!canManage(req, pet.addedBy)) {
     return res.status(403).send({ message: 'forbidden access' });
   }
-  const result = await petCollection.updateOne({ _id: pet._id }, { $set: { adopted: !!req.body.adopted } });
+  const adopted = req.body.adopted === true;
+  if (!adopted) {
+    const accepted = await requestCollection.findOne({ petId: req.params.id, status: 'accepted' });
+    if (accepted) {
+      return res.status(400).send({ message: `this pet was adopted by ${accepted.userName}` });
+    }
+  }
+  const result = await petCollection.updateOne({ _id: pet._id }, { $set: { adopted } });
+  if (adopted) {
+    await requestCollection.updateMany({ petId: req.params.id, status: 'pending' }, { $set: { status: 'rejected' } });
+  }
   res.send(result);
 });
 
@@ -304,10 +368,10 @@ app.delete('/pets/:id', verifyToken, checkId, async (req, res) => {
 // adoption requests
 app.post('/requests', verifyToken, async (req, res) => {
   const { petId, phone, address } = req.body;
-  if (!isValidId(petId || '')) {
+  if (!isValidId(petId)) {
     return res.status(400).send({ message: 'invalid pet id' });
   }
-  if (!phone || !address) {
+  if (!isText(phone, 20) || !isText(address, 300)) {
     return res.status(400).send({ message: 'phone and address are required' });
   }
   const pet = await petCollection.findOne({ _id: new ObjectId(petId) });
@@ -329,8 +393,8 @@ app.post('/requests', verifyToken, async (req, res) => {
     ownerEmail: pet.addedBy,
     userName: req.user.name,
     userEmail: req.user.email,
-    phone,
-    address,
+    phone: phone.trim(),
+    address: address.trim(),
     status: 'pending',
     createdAt: new Date(),
   };
@@ -339,7 +403,10 @@ app.post('/requests', verifyToken, async (req, res) => {
 });
 
 app.get('/my-requests', verifyToken, async (req, res) => {
-  const result = await requestCollection.find({ userEmail: req.user.email }).sort({ createdAt: -1 }).toArray();
+  const result = await requestCollection
+    .find({ userEmail: req.user.email }, { projection: { ownerEmail: 0 } })
+    .sort({ createdAt: -1 })
+    .toArray();
   res.send(result);
 });
 
@@ -349,17 +416,14 @@ app.get('/received-requests', verifyToken, async (req, res) => {
 });
 
 app.delete('/requests/:id', verifyToken, checkId, async (req, res) => {
-  const request = await requestCollection.findOne({ _id: new ObjectId(req.params.id) });
-  if (!request) {
-    return res.status(404).send({ message: 'request not found' });
+  const result = await requestCollection.deleteOne({
+    _id: new ObjectId(req.params.id),
+    userEmail: req.user.email,
+    status: 'pending',
+  });
+  if (result.deletedCount === 0) {
+    return res.status(400).send({ message: 'only your pending requests can be cancelled' });
   }
-  if (request.userEmail !== req.user.email) {
-    return res.status(403).send({ message: 'forbidden access' });
-  }
-  if (request.status !== 'pending') {
-    return res.status(400).send({ message: 'only pending requests can be cancelled' });
-  }
-  const result = await requestCollection.deleteOne({ _id: request._id });
   res.send(result);
 });
 
@@ -393,16 +457,15 @@ app.patch('/requests/:id', verifyToken, checkId, async (req, res) => {
     );
   }
 
-  const result = await requestCollection.updateOne({ _id: request._id }, { $set: { status } });
+  const result = await requestCollection.updateOne({ _id: request._id, status: 'pending' }, { $set: { status } });
   res.send(result);
 });
 
 // donation campaigns
 app.get('/campaigns', async (req, res) => {
-  const page = Math.max(parseInt(req.query.page) || 0, 0);
-  const limit = Math.min(parseInt(req.query.limit) || PAGE_SIZE, 50);
+  const { page, limit } = getPaging(req.query);
   const campaigns = await campaignCollection
-    .find()
+    .find({}, { projection: { createdBy: 0 } })
     .sort({ createdAt: -1 })
     .skip(page * limit)
     .limit(limit + 1)
@@ -412,7 +475,10 @@ app.get('/campaigns', async (req, res) => {
 });
 
 app.get('/campaigns/:id', checkId, async (req, res) => {
-  const campaign = await campaignCollection.findOne({ _id: new ObjectId(req.params.id) });
+  const campaign = await campaignCollection.findOne(
+    { _id: new ObjectId(req.params.id) },
+    { projection: { createdBy: 0 } }
+  );
   if (!campaign) {
     return res.status(404).send({ message: 'campaign not found' });
   }
@@ -441,6 +507,7 @@ app.post('/campaigns', verifyToken, async (req, res) => {
     donatedAmount: 0,
     paused: false,
     createdBy: req.user.email,
+    ownerId: String(req.user._id),
     creatorName: req.user.name,
     createdAt: new Date(),
   };
@@ -457,6 +524,9 @@ app.put('/campaigns/:id', verifyToken, checkId, async (req, res) => {
     return res.status(403).send({ message: 'forbidden access' });
   }
   const updated = pick(req.body, ['petName', 'petImage', 'maxAmount', 'lastDate', 'shortDescription', 'longDescription']);
+  if (updated.lastDate === String(campaign.lastDate).slice(0, 10)) {
+    delete updated.lastDate;
+  }
   const error = validateCampaign(updated, true);
   if (error) {
     return res.status(400).send({ message: error });
@@ -479,7 +549,10 @@ app.patch('/campaigns/:id/pause', verifyToken, checkId, async (req, res) => {
   if (!canManage(req, campaign.createdBy)) {
     return res.status(403).send({ message: 'forbidden access' });
   }
-  const result = await campaignCollection.updateOne({ _id: campaign._id }, { $set: { paused: !!req.body.paused } });
+  const result = await campaignCollection.updateOne(
+    { _id: campaign._id },
+    { $set: { paused: req.body.paused === true } }
+  );
   res.send(result);
 });
 
@@ -497,7 +570,10 @@ app.get('/campaigns/:id/donors', verifyToken, checkId, async (req, res) => {
     return res.status(403).send({ message: 'forbidden access' });
   }
   const donors = await donationCollection
-    .find({ campaignId: req.params.id }, { projection: { donorName: 1, donorEmail: 1, amount: 1, createdAt: 1 } })
+    .find(
+      { campaignId: req.params.id, status: { $ne: 'refunded' } },
+      { projection: { donorName: 1, donorEmail: 1, amount: 1, createdAt: 1 } }
+    )
     .sort({ createdAt: -1 })
     .toArray();
   res.send(donors);
@@ -507,7 +583,7 @@ app.get('/campaigns/:id/donors', verifyToken, checkId, async (req, res) => {
 app.post('/create-payment-intent', verifyToken, async (req, res) => {
   const { campaignId } = req.body;
   const amount = Number(req.body.amount);
-  if (!isValidId(campaignId || '')) {
+  if (!isValidId(campaignId)) {
     return res.status(400).send({ message: 'invalid campaign id' });
   }
   if (!Number.isInteger(amount) || amount < 100) {
@@ -515,6 +591,10 @@ app.post('/create-payment-intent', verifyToken, async (req, res) => {
   }
   const campaign = await campaignCollection.findOne({ _id: new ObjectId(campaignId) });
   if (!campaign || !isCampaignOpen(campaign)) {
+    return res.status(400).send({ message: 'this campaign is not accepting donations' });
+  }
+  const creator = await userCollection.findOne({ email: campaign.createdBy });
+  if (creator?.banned) {
     return res.status(400).send({ message: 'this campaign is not accepting donations' });
   }
   if (campaign.donatedAmount + amount > campaign.maxAmount) {
@@ -536,51 +616,73 @@ app.post('/create-payment-intent', verifyToken, async (req, res) => {
 
 app.post('/donations', verifyToken, async (req, res) => {
   const { paymentIntentId } = req.body;
-  if (!paymentIntentId) {
-    return res.status(400).send({ message: 'paymentIntentId is required' });
+  if (typeof paymentIntentId !== 'string' || !/^pi_[A-Za-z0-9_]+$/.test(paymentIntentId)) {
+    return res.status(400).send({ message: 'invalid payment' });
   }
   const already = await donationCollection.findOne({ paymentIntentId });
   if (already) {
+    if (already.donorEmail !== req.user.email) {
+      return res.status(400).send({ message: 'invalid payment' });
+    }
     return res.send(already);
   }
 
   let paymentIntent;
   try {
-    paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId);
+    paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId, { expand: ['latest_charge'] });
   } catch (error) {
     return res.status(400).send({ message: 'invalid payment' });
   }
   if (paymentIntent.status !== 'succeeded' || paymentIntent.metadata.email !== req.user.email) {
     return res.status(400).send({ message: 'payment not completed' });
   }
+  if (paymentIntent.latest_charge?.amount_refunded > 0) {
+    return res.status(400).send({ message: 'this payment was refunded' });
+  }
 
   const campaignId = paymentIntent.metadata.campaignId;
   const amount = paymentIntent.amount / 100;
-  const campaign = await campaignCollection.findOne({ _id: new ObjectId(campaignId) });
-  if (!campaign) {
-    return res.status(404).send({ message: 'campaign not found' });
-  }
+  const campaign = isValidId(campaignId) ? await campaignCollection.findOne({ _id: new ObjectId(campaignId) }) : null;
 
   const donation = {
     campaignId,
-    petName: campaign.petName,
-    petImage: campaign.petImage,
-    campaignOwner: campaign.createdBy,
+    petName: campaign?.petName || 'Removed campaign',
+    petImage: campaign?.petImage || '',
+    campaignOwner: campaign?.createdBy || '',
     donorName: req.user.name,
     donorEmail: req.user.email,
     amount,
     paymentIntentId,
+    status: 'completed',
     createdAt: new Date(),
   };
   try {
-    await donationCollection.insertOne(donation);
+    const result = await donationCollection.insertOne(donation);
+    donation._id = result.insertedId;
   } catch (error) {
     if (error.code === 11000) {
       return res.send(await donationCollection.findOne({ paymentIntentId }));
     }
     throw error;
   }
-  await campaignCollection.updateOne({ _id: campaign._id }, { $inc: { donatedAmount: amount } });
+
+  const counted = campaign
+    ? await campaignCollection.updateOne(
+        {
+          _id: campaign._id,
+          paused: false,
+          $expr: { $lte: [{ $add: ['$donatedAmount', amount] }, '$maxAmount'] },
+        },
+        { $inc: { donatedAmount: amount } }
+      )
+    : { matchedCount: 0 };
+
+  if (counted.matchedCount === 0) {
+    await stripe.refunds.create({ payment_intent: paymentIntentId });
+    await donationCollection.updateOne({ _id: donation._id }, { $set: { status: 'refunded', refundedAt: new Date() } });
+    return res.status(400).send({ message: 'this campaign can no longer accept your donation, so it was refunded' });
+  }
+
   res.send(donation);
 });
 
@@ -602,21 +704,35 @@ app.post('/donations/:id/refund', verifyToken, checkId, async (req, res) => {
   if (donation.donorEmail !== req.user.email && req.user.role !== 'admin') {
     return res.status(403).send({ message: 'forbidden access' });
   }
+
+  const claimed = await donationCollection.findOneAndUpdate(
+    { _id: donation._id, status: { $nin: ['refunded', 'refunding'] } },
+    { $set: { status: 'refunding' } }
+  );
+  if (!claimed) {
+    return res.status(400).send({ message: 'this donation was already refunded' });
+  }
+
   try {
     await stripe.refunds.create({ payment_intent: donation.paymentIntentId });
   } catch (error) {
+    await donationCollection.updateOne({ _id: donation._id }, { $set: { status: 'completed' } });
     return res.status(400).send({ message: error.message });
   }
-  await donationCollection.deleteOne({ _id: donation._id });
-  await campaignCollection.updateOne(
-    { _id: new ObjectId(donation.campaignId) },
-    { $inc: { donatedAmount: -donation.amount } }
-  );
+
+  await donationCollection.updateOne({ _id: donation._id }, { $set: { status: 'refunded', refundedAt: new Date() } });
+  if (isValidId(donation.campaignId)) {
+    await campaignCollection.updateOne(
+      { _id: new ObjectId(donation.campaignId) },
+      { $inc: { donatedAmount: -donation.amount } }
+    );
+  }
   res.send({ message: 'donation refunded' });
 });
 
 // reports
 app.get('/admin/stats', verifyToken, verifyAdmin, async (req, res) => {
+  const paid = { $match: { status: { $ne: 'refunded' } } };
   const [users, admins, banned, pets, adoptedPets, campaigns, requests, donationTotals, petsByCategory, monthlyDonations] =
     await Promise.all([
       userCollection.countDocuments(),
@@ -626,13 +742,22 @@ app.get('/admin/stats', verifyToken, verifyAdmin, async (req, res) => {
       petCollection.countDocuments({ adopted: true }),
       campaignCollection.countDocuments(),
       requestCollection.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]).toArray(),
-      donationCollection.aggregate([{ $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } }]).toArray(),
+      donationCollection
+        .aggregate([paid, { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } }])
+        .toArray(),
       petCollection.aggregate([{ $group: { _id: '$category', count: { $sum: 1 } } }, { $sort: { count: -1 } }]).toArray(),
       donationCollection
         .aggregate([
-          { $group: { _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } }, total: { $sum: '$amount' } } },
-          { $sort: { _id: 1 } },
+          paid,
+          {
+            $group: {
+              _id: { $dateToString: { format: '%Y-%m', date: '$createdAt', timezone: 'Asia/Dhaka' } },
+              total: { $sum: '$amount' },
+            },
+          },
+          { $sort: { _id: -1 } },
           { $limit: 12 },
+          { $sort: { _id: 1 } },
         ])
         .toArray(),
     ]);
@@ -661,13 +786,10 @@ app.use((err, req, res, next) => {
   res.status(500).send({ message: 'something went wrong' });
 });
 
-client
-  .connect()
-  .then(() => {
-    userCollection.createIndex({ email: 1 }, { unique: true });
-    donationCollection.createIndex({ paymentIntentId: 1 }, { unique: true });
-  })
-  .catch(console.error);
+Promise.all([
+  userCollection.createIndex({ email: 1 }, { unique: true }),
+  donationCollection.createIndex({ paymentIntentId: 1 }, { unique: true }),
+]).catch((error) => console.error('index setup failed:', error.message));
 
 if (require.main === module) {
   app.listen(port, () => {
