@@ -10,7 +10,7 @@ const app = express();
 const port = process.env.PORT || 5000;
 
 app.use(cors({ origin: process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',') : true }));
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
 if (!admin.apps.length) {
   admin.initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID });
